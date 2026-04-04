@@ -40,17 +40,44 @@ function convertOpenAIToVertex(openaiBody) {
 
     for (const msg of messages) {
         const role = msg.role || "user";
-        const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+        let parts = [];
+
+        if (Array.isArray(msg.content)) {
+            for (const item of msg.content) {
+                if (item.type === 'text') {
+                    parts.push({ text: item.text });
+                } else if (item.type === 'image_url') {
+                    const url = item.image_url.url;
+                    if (url.startsWith('data:')) {
+                        const match = url.match(/^data:([^;]+);base64,(.*)$/);
+                        if (match) {
+                            parts.push({
+                                inlineData: {
+                                    mimeType: match[1],
+                                    data: match[2]
+                                }
+                            });
+                        }
+                    } else {
+                        parts.push({ __image_url__: url });
+                    }
+                }
+            }
+        } else {
+            // 处理纯文本内容
+            const textContent = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+            parts.push({ text: textContent });
+        }
 
         if (role === "system") {
-            systemInstruction = { parts: [{ text: content }] };
+            systemInstruction = { parts: parts };
             continue;
         }
 
         const vertexRole = role === "user" ? "user" : "model";
         vertexReq.contents.push({
             role: vertexRole,
-            parts: [{ text: content }]
+            parts: parts
         });
     }
 
@@ -95,6 +122,40 @@ app.post('/v1/chat/completions', async (req, res) => {
 
         // 1. 转换格式
         const vertexReqBody = convertOpenAIToVertex(body);
+
+        // 1.5 异步预处理图片 URL
+        for (let content of vertexReqBody.contents) {
+            for (let i = 0; i < content.parts.length; i++) {
+                if (content.parts[i].__image_url__) {
+                    const imageUrl = content.parts[i].__image_url__;
+                    try {
+                        console.log(`[Nova Proxy] Downloading external image: ${imageUrl}`);
+                        const imgResp = await fetch(imageUrl, {
+                            agent: proxyAgent,
+                            timeout: 30000,
+                            headers: { 'User-Agent': 'Mozilla/5.0' }
+                        });
+                        if (imgResp.ok) {
+                            const buffer = await imgResp.buffer();
+                            const contentType = imgResp.headers.get('content-type') || 'image/jpeg';
+                            console.log(`[Nova Proxy] Downloaded. Size: ${buffer.length}, Type: ${contentType}`);
+                            content.parts[i] = {
+                                inlineData: {
+                                    mimeType: contentType,
+                                    data: buffer.toString('base64')
+                                }
+                            };
+                        } else {
+                            console.error(`[Nova Proxy] Download failed: ${imgResp.status}`);
+                            content.parts.splice(i, 1); i--;
+                        }
+                    } catch (e) {
+                        console.error(`[Nova Proxy] Download error: ${e.message}`);
+                        content.parts.splice(i, 1); i--;
+                    }
+                }
+            }
+        }
         const action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
 
         // 2. 构造目标 URL
